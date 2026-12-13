@@ -1,72 +1,79 @@
 import torch
 import torch.nn as nn
-from networks.base_model import BaseModel
+
+from networks.base_model import CheckpointStore
 from networks.cliff import CLIFF, CLIFFGlobalOnly
 from options.train_options import TrainOptions
 
 
-class Trainer(BaseModel):
-    def name(self):
-        return "Trainer"
+class Trainer(nn.Module):
+    def __init__(self, options: TrainOptions) -> None:
+        super().__init__()
+        self.options = options
+        self.device = (
+            torch.device(f"cuda:{options.gpu_ids[0]}")
+            if options.gpu_ids
+            else torch.device("cpu")
+        )
+        architecture = CLIFF if options.variant == "global+local" else CLIFFGlobalOnly
+        detector = architecture(partial_unfreeze=options.unfreeze_last_layers)
+        detector.to(self.device)
+        self.model: nn.Module = (
+            nn.DataParallel(detector) if torch.cuda.device_count() > 1 else detector
+        )
 
-    def __init__(self, opt: TrainOptions):
-        super(Trainer, self).__init__(opt)
-        
-
-        base_model = CLIFF if opt.variant == 'global+local' else CLIFFGlobalOnly
-        self.model = base_model(partial_unfreeze=opt.unfreeze_last_layers)
-            
-        if self.is_train:
-            if torch.cuda.device_count() > 1:
-                self.model = nn.DataParallel(self.model)
-            self.loss_fn = nn.BCEWithLogitsLoss()
-            if opt.optim == "adam":
-                self.optimizer = torch.optim.AdamW(
-                    self.model.parameters(), lr=opt.lr, betas=(opt.beta1, 0.999), weight_decay=opt.weight_decay
-                )
-            elif opt.optim == "sgd":
-                self.optimizer = torch.optim.SGD(
-                    self.model.parameters(), lr=opt.lr, momentum=0.0, weight_decay=0
-                )
-            else:
-                raise ValueError("optim should be [adam, sgd]")
-            
-        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(self.optimizer, T_max=opt.niter, eta_min=1e-6)
-
-        if self.is_train and opt.continue_train:
-            print(opt.model_path)
-            self.load_networks(opt.model_path)
-            if torch.cuda.device_count() > 1:
-                self.model = nn.DataParallel(self.model)
-
-        if len(opt.gpu_ids) == 0:
-            self.model.to("cpu")
+        if options.optim == "adam":
+            self.optimizer = torch.optim.AdamW(
+                self.model.parameters(),
+                lr=options.lr,
+                betas=(options.beta1, 0.999),
+                weight_decay=options.weight_decay,
+            )
+        elif options.optim == "sgd":
+            self.optimizer = torch.optim.SGD(self.model.parameters(), lr=options.lr)
         else:
-            self.model.to(opt.gpu_ids[0])
+            raise ValueError("optim must be either 'adam' or 'sgd'")
 
-    def adjust_learning_rate(self, min_lr=1e-6):
-        for param_group in self.optimizer.param_groups:
-            param_group["lr"] /= 2.0
-            if param_group["lr"] < min_lr:
-                param_group["lr"] = min_lr
-                return False
+        self.loss_function = nn.BCEWithLogitsLoss()
+        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            self.optimizer, T_max=options.niter, eta_min=1e-6
+        )
+        self.checkpoints = CheckpointStore(
+            options.checkpoints_dir, options.experiment_name, self.device
+        )
+        self.step = 0
+
+        if options.continue_train:
+            self.step = self.checkpoints.restore(
+                options.model_path,
+                self.model,
+                self.optimizer,
+                restore_optimizer=not options.new_optim,
+            )
+            if options.new_optim:
+                self._set_learning_rate(options.lr)
+
+    def forward(
+        self,
+        source_images: torch.Tensor,
+        global_images: torch.Tensor,
+        image_sizes: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.model(source_images, global_images, image_sizes)
+
+    def loss(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        return self.loss_function(logits.squeeze(1), labels.float())
+
+    def save_checkpoint(self, label: str | int) -> str:
+        return self.checkpoints.save(label, self.model, self.optimizer, self.step)
+
+    def _set_learning_rate(self, value: float) -> None:
+        for group in self.optimizer.param_groups:
+            group["lr"] = value
+
+    def lower_learning_rate(self, floor: float = 1e-6) -> bool:
+        current = min(float(group["lr"]) for group in self.optimizer.param_groups)
+        if current <= floor:
+            return False
+        self._set_learning_rate(max(floor, current / 2))
         return True
-
-    def set_input(self, data):
-        self.input_img = data[0]  # (batch_size, 6, 3, 224, 224)
-        self.cropped_img = data[1].to(self.device)
-        self.label = data[2].to(self.device).float()  # (batch_size)
-        self.scale = data[3].to(self.device).float()
-
-    def forward(self):
-        self.output = self.model(self.input_img, self.cropped_img, self.scale)
-
-    def get_loss(self):
-        return self.loss_fn(self.output.squeeze(1), self.label)
-
-    def optimize_parameters(self):
-        self.forward()
-        self.loss = self.loss_fn(self.output.squeeze(1), self.label)
-        self.optimizer.zero_grad()
-        self.loss.backward()
-        self.optimizer.step()

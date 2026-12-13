@@ -1,6 +1,5 @@
 import csv
 import io
-from collections import OrderedDict
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -10,13 +9,16 @@ from tqdm import tqdm
 
 from data.dataloader import get_loader
 from networks.cliff import CLIFF, CLIFFGlobalOnly
+from networks.base_model import load_checkpoint_weights
 from options.data_options import Models
 from options.test_options import TestOptions
 from storage.base import BaseFS
 from storage.default import get_storage_fs
 
 
-def _best_threshold_by_accuracy(y_true: np.ndarray, y_score: np.ndarray) -> tuple[float, float]:
+def _best_threshold_by_accuracy(
+    y_true: np.ndarray, y_score: np.ndarray
+) -> tuple[float, float]:
     unique_labels = np.unique(y_true)
     if unique_labels.size < 2:
         return float("nan"), float("nan")
@@ -27,12 +29,16 @@ def _best_threshold_by_accuracy(y_true: np.ndarray, y_score: np.ndarray) -> tupl
         return float("nan"), float("nan")
 
     fpr, tpr, thresholds = roc_curve(y_true, y_score)
-    acc_by_threshold = (tpr * positives + (1.0 - fpr) * negatives) / (positives + negatives)
+    acc_by_threshold = (tpr * positives + (1.0 - fpr) * negatives) / (
+        positives + negatives
+    )
     best_index = int(np.argmax(acc_by_threshold))
     return float(thresholds[best_index]), float(acc_by_threshold[best_index])
 
 
-def validate(model: torch.nn.Module, data_loader) -> tuple[float, float, float, int, float, float]:
+def validate(
+    model: torch.nn.Module, data_loader
+) -> tuple[float, float, float, int, float, float]:
     device = next(model.parameters()).device
     amp = cast(Any, torch.amp)
     use_amp = device.type == "cuda"
@@ -62,15 +68,22 @@ def validate(model: torch.nn.Module, data_loader) -> tuple[float, float, float, 
     if np.any(y_true_arr == 1):
         ap = average_precision_score(y_true_arr, y_pred_arr)
     else:
-        ap = float('nan')
+        ap = float("nan")
 
     if unique_labels.size >= 2:
         fpr, tpr, _ = roc_curve(y_true_arr, y_pred_arr)
         roc_auc = auc(fpr, tpr)
     else:
-        roc_auc = float('nan')
+        roc_auc = float("nan")
     num_images = int(y_true_arr.shape[0])
-    return float(acc), float(roc_auc), float(ap), num_images, float(best_threshold), float(best_acc)
+    return (
+        float(acc),
+        float(roc_auc),
+        float(ap),
+        num_images,
+        float(best_threshold),
+        float(best_acc),
+    )
 
 
 def _load_model(
@@ -82,15 +95,8 @@ def _load_model(
 ) -> torch.nn.Module:
     model = CLIFFGlobalOnly() if variant == "global-only" else CLIFF()
     checkpoint_bytes = fs.read_bytes(checkpoint_path)
-    state_dict = torch.load(io.BytesIO(checkpoint_bytes), map_location=device)
-
-    model_state = state_dict["model"]
-    clean_state = OrderedDict()
-    for key, value in model_state.items():
-        clean_key = key[7:] if key.startswith("module.") else key
-        clean_state[clean_key] = value
-
-    model.load_state_dict(clean_state)
+    checkpoint = torch.load(io.BytesIO(checkpoint_bytes), map_location=device)
+    load_checkpoint_weights(model, checkpoint)
     model.to(device)
     model.eval()
     return model
@@ -136,8 +142,12 @@ def main() -> None:
     dataroot_fs = get_storage_fs(opt.dataroot)
     results_fs = get_storage_fs(opt.results_dir)
 
-    device = torch.device(f"cuda:{opt.gpu_ids[0]}") if opt.gpu_ids else torch.device("cpu")
-    model = _load_model(opt.model_path, device, checkpoint_fs, opt.backbone, opt.variant)
+    device = (
+        torch.device(f"cuda:{opt.gpu_ids[0]}") if opt.gpu_ids else torch.device("cpu")
+    )
+    model = _load_model(
+        opt.model_path, device, checkpoint_fs, opt.backbone, opt.variant
+    )
 
     models = _resolve_models(opt, dataroot_fs)
     print("Models to evaluate:", ", ".join(models))
@@ -147,7 +157,7 @@ def main() -> None:
     jpeg_qualities = [100] if opt.blur_only else [100, 95, 90, 85, 80, 70]
 
     rows: list[dict[str, float | int | str]] = []
-    
+
     for model_name in models:
         test_cases = []
         for sigma in blur_sigmas:
@@ -155,21 +165,21 @@ def main() -> None:
         for quality in jpeg_qualities:
             if quality != 100:  # avoid duplicate (0.0, 100)
                 test_cases.append((0.0, quality))
-                
+
         # Make unique cases, preserving order
         test_cases = list(dict.fromkeys(test_cases))
 
         for sigma, quality in test_cases:
             dataset_options = opt.get_dataset_options(split=opt.test_split)
             dataset_options.models = [model_name]
-            
+
             # Configure data augmentation specifically for robust testing
             dataset_options.transforms = {
                 "blur": 1.0 if sigma > 0 else 0.0,
                 "jpeg": 1.0 if quality < 100 else 0.0,
                 "hflip": 0.0,
             }
-            # v2.GaussianBlur throws ValueError if sigma=0.0, so we pass a small >0 value 
+            # v2.GaussianBlur throws ValueError if sigma=0.0, so we pass a small >0 value
             # when sigma is 0 since the probability of applying it is 0.0 anyway.
             dataset_options.blur_sigma = sigma if sigma > 0 else (0.1, 0.1)
             dataset_options.jpeg_quality = quality
@@ -179,11 +189,15 @@ def main() -> None:
                 train=False,
                 input_size=opt.load_size,
                 crop_size=opt.crop_size,
-                force_augment=True, # Force transformations on test set
+                force_augment=True,  # Force transformations on test set
             )
 
-            print(f"Testing [model={model_name}] | Blur Sigma={sigma} | JPEG Quality={quality}")
-            acc, roc_auc, ap, num_images, best_threshold, best_acc = validate(model, loader)
+            print(
+                f"Testing [model={model_name}] | Blur Sigma={sigma} | JPEG Quality={quality}"
+            )
+            acc, roc_auc, ap, num_images, best_threshold, best_acc = validate(
+                model, loader
+            )
 
             print(
                 f" -> acc@0.5={acc:.4f}, best_thr={best_threshold:.4f}, "
@@ -205,7 +219,11 @@ def main() -> None:
                 }
             )
 
-    csv_name = f"{opt.experiment_name}_robustness_results.csv" if opt.experiment_name else "robustness_results.csv"
+    csv_name = (
+        f"{opt.experiment_name}_robustness_results.csv"
+        if opt.experiment_name
+        else "robustness_results.csv"
+    )
     csv_path = results_fs.join_path(opt.results_dir, csv_name)
     csv_content = _build_results_csv(rows)
     results_fs.write_text(csv_path, csv_content)

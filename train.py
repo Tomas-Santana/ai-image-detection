@@ -1,215 +1,244 @@
 import os
+from dataclasses import dataclass
 from typing import Any, Sized, cast
-import torch
-from tensorboardX import SummaryWriter
+
 import numpy as np
-from earlystop import EarlyStopping
-from networks.trainer import Trainer
-from options.train_options import TrainOptions
-from data.dataloader import get_loader
-from sklearn.metrics import average_precision_score, accuracy_score, roc_curve, auc
-from storage.default import is_azure_blob_url
+import torch
+from sklearn.metrics import accuracy_score, auc, average_precision_score, roc_curve
+from tensorboardX import SummaryWriter
 from tqdm import tqdm
 
+from data.dataloader import get_loader
+from earlystop import MaxMetricStopper
+from networks.trainer import Trainer
+from options.train_options import TrainOptions
+from storage.default import is_azure_blob_url
 
-def _resolve_tensorboard_log_root(checkpoints_dir: str, experiment_name: str) -> str:
+
+@dataclass(frozen=True)
+class EvaluationMetrics:
+    accuracy: float
+    roc_auc: float
+    average_precision: float
+
+
+def _dataset_size(loader: Any) -> int | None:
+    try:
+        return len(cast(Sized, loader.dataset))
+    except TypeError:
+        return None
+
+
+def _tensorboard_root(checkpoints_dir: str, experiment_name: str) -> str:
     if is_azure_blob_url(checkpoints_dir):
-        local_log_root = os.path.join('./checkpoints', experiment_name)
-        print(
-            "checkpoints_dir is an Azure Blob URL; TensorBoard logs will be written locally to %s"
-            % local_log_root
-        )
-        return local_log_root
+        destination = os.path.join("checkpoints", experiment_name)
+        print(f"TensorBoard logs will be stored locally at {destination}")
+        return destination
     return os.path.join(checkpoints_dir, experiment_name)
 
 
-def _append_evalacc_row(epoch: int, acc: float, roc_auc: float, ap: float) -> None:
-    info = [str(epoch), ',', str(acc), ',', str(roc_auc), ',', str(ap)]
-    with open('./evalacc.txt', 'a', encoding='utf-8') as f:
-        f.writelines(info)
-        f.writelines('\n')
-
-
-def _build_google_sheets_reporter(opt: TrainOptions) -> Any | None:
-    if not opt.save_results_to_google_sheets:
+def _google_sheets_reporter(options: TrainOptions) -> Any | None:
+    if not options.save_results_to_google_sheets:
         return None
-
     from reporting.google_sheets_reporter import GoogleSheetsEpochReporter
 
-    credentials_path = opt.google_sheets_credentials_path or None
     return GoogleSheetsEpochReporter(
-        spreadsheet_id=opt.google_sheets_spreadsheet_id,
-        experiment_name=opt.experiment_name,
-        credentials_path=credentials_path,
+        spreadsheet_id=options.google_sheets_spreadsheet_id,
+        experiment_name=options.experiment_name,
+        credentials_path=options.google_sheets_credentials_path or None,
     )
 
 
-def _append_google_sheets_row(
+def _record_epoch(
     reporter: Any | None,
     epoch: int,
-    train_loss: float,
-    acc: float,
-    roc_auc: float,
-    ap: float,
-    total_steps: int,
+    training_loss: float,
+    metrics: EvaluationMetrics,
+    step: int,
 ) -> None:
-    if reporter is None:
-        return
-    reporter.append_epoch_result(
-        epoch=epoch,
-        train_loss=train_loss,
-        accuracy=acc,
-        roc_auc=roc_auc,
-        average_precision=ap,
-        total_steps=total_steps,
-    )
+    with open("evalacc.txt", "a", encoding="utf-8") as output:
+        output.write(
+            f"{epoch},{metrics.accuracy},{metrics.roc_auc},"
+            f"{metrics.average_precision}\n"
+        )
+    if reporter is not None:
+        reporter.append_epoch_result(
+            epoch=epoch,
+            train_loss=training_loss,
+            accuracy=metrics.accuracy,
+            roc_auc=metrics.roc_auc,
+            average_precision=metrics.average_precision,
+            total_steps=step,
+        )
 
-def validate(model, data_loader):
+
+def train_epoch(
+    trainer: Trainer,
+    loader: Any,
+    scaler: Any,
+    writer: SummaryWriter,
+    checkpoint_interval: int,
+    epoch: int,
+    epoch_count: int,
+) -> float:
+    trainer.train()
+    cumulative_loss = 0.0
+    batch_count = 0
+    use_amp = trainer.device.type == "cuda"
+
+    for batch in tqdm(loader, desc=f"Epoch {epoch + 1}/{epoch_count}"):
+        source = batch[0].to(trainer.device)
+        global_view = batch[1].to(trainer.device)
+        labels = batch[2].to(trainer.device)
+        image_sizes = batch[3].to(trainer.device)
+
+        trainer.optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
+            logits = trainer(source, global_view, image_sizes)
+            loss = trainer.loss(logits, labels)
+        scaler.scale(loss).backward()
+        scaler.step(trainer.optimizer)
+        scaler.update()
+
+        trainer.step += 1
+        loss_value = float(loss.detach())
+        cumulative_loss += loss_value
+        batch_count += 1
+
+        if trainer.step % checkpoint_interval == 0:
+            writer.add_scalar("loss", loss_value, trainer.step)
+            destination = trainer.save_checkpoint("latest")
+            print(
+                f"step {trainer.step}: loss={loss_value:.6f}; checkpoint={destination}"
+            )
+
+    if batch_count == 0:
+        return float("nan")
+    return cumulative_loss / batch_count
+
+
+def evaluate(model: torch.nn.Module, loader: Any) -> EvaluationMetrics:
+    model.eval()
     device = next(model.parameters()).device
-    amp = cast(Any, torch.amp)
-    use_amp = device.type == 'cuda'
-    try:
-        print("number of validation images: ", len(cast(Sized, data_loader.dataset)))
-    except TypeError:
-        print("number of validation images: unknown (iterable dataset)")
+    use_amp = device.type == "cuda"
+    labels: list[float] = []
+    probabilities: list[float] = []
 
     with torch.no_grad():
-        y_true, y_pred = [], []
-        for data in data_loader:
-            input_img = data[0]
-            cropped_img = data[1].to(device)
-            label = data[2].to(device)
-            scale = data[3].to(device)
+        for batch in loader:
+            source = batch[0].to(device)
+            global_view = batch[1].to(device)
+            target = batch[2].to(device)
+            image_sizes = batch[3].to(device)
+            with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
+                logits = model(source, global_view, image_sizes)
+            probabilities.extend(logits.sigmoid().flatten().tolist())
+            labels.extend(target.flatten().tolist())
 
-            with amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
-                logits = model(input_img, cropped_img, scale)
-            y_pred.extend(logits.sigmoid().flatten().tolist())
-            y_true.extend(label.flatten().tolist())
-
-    y_true, y_pred = np.array(y_true), np.array(y_pred)
-    acc = float(accuracy_score(y_true, y_pred > 0.5))
-    unique_labels = np.unique(y_true)
-
-    if np.any(y_true == 1):
-        ap = float(average_precision_score(y_true, y_pred))
+    truth = np.asarray(labels)
+    scores = np.asarray(probabilities)
+    accuracy = float(accuracy_score(truth, scores > 0.5))
+    average_precision = (
+        float(average_precision_score(truth, scores))
+        if np.any(truth == 1)
+        else float("nan")
+    )
+    if np.unique(truth).size >= 2:
+        false_positive_rate, true_positive_rate, _ = roc_curve(truth, scores)
+        roc_auc = float(auc(false_positive_rate, true_positive_rate))
     else:
-        ap = float('nan')
-
-    if unique_labels.size >= 2:
-        fpr, tpr, _ = roc_curve(y_true, y_pred)
-        roc_auc = float(auc(fpr, tpr))
-    else:
-        roc_auc = float('nan')
-        print(
-            f"Validation labels contain one class only ({unique_labels.tolist()}); roc_auc set to NaN for this epoch"
-        )
- 
-    return acc, roc_auc, ap
+        roc_auc = float("nan")
+        print("ROC AUC is undefined because validation contains only one class")
+    return EvaluationMetrics(accuracy, roc_auc, average_precision)
 
 
-if __name__ == '__main__':
-    opt = TrainOptions().parse_args()
-    amp = cast(Any, torch.amp)
-    use_amp = len(opt.gpu_ids) > 0 and torch.cuda.is_available()
-    scaler = amp.GradScaler("cuda", enabled=use_amp)
-    google_sheets_reporter = _build_google_sheets_reporter(opt)
+def save_checkpoint(trainer: Trainer, label: str | int) -> str:
+    destination = trainer.save_checkpoint(label)
+    print(f"saved checkpoint: {destination}")
+    return destination
+
+
+def run_training(options: TrainOptions) -> None:
     train_loader = get_loader(
-        opt.train_dataset_options,
+        options.train_dataset_options,
         train=True,
-        input_size=opt.load_size,
-        crop_size=opt.crop_size,
+        input_size=options.load_size,
+        crop_size=options.crop_size,
     )
-    val_loader = get_loader(
-        opt.val_dataset_options,
+    validation_loader = get_loader(
+        options.val_dataset_options,
         train=False,
-        input_size=opt.load_size,
-        crop_size=opt.crop_size,
+        input_size=options.load_size,
+        crop_size=options.crop_size,
     )
+    train_size = _dataset_size(train_loader)
+    validation_size = _dataset_size(validation_loader)
+    print(f"training images: {train_size if train_size is not None else 'unknown'}")
+    print(
+        "validation images: "
+        f"{validation_size if validation_size is not None else 'unknown'}"
+    )
+
+    trainer = Trainer(options)
+    print(
+        "trainable parameters: "
+        f"{sum(p.numel() for p in trainer.parameters() if p.requires_grad)}"
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=trainer.device.type == "cuda")
+    log_root = _tensorboard_root(options.checkpoints_dir, options.experiment_name)
+    train_writer = SummaryWriter(os.path.join(log_root, "train"))
+    validation_writer = SummaryWriter(os.path.join(log_root, "val"))
+    reporter = _google_sheets_reporter(options)
+    stopper = MaxMetricStopper(options.earlystop_epoch, min_gain=0.0001)
+
     try:
-        dataset_size = len(cast(Sized, train_loader.dataset))
-        print('#training images = %d' % dataset_size)
-    except TypeError:
-        print('#training images = unknown (iterable dataset)')
-
-    tensorboard_log_root = _resolve_tensorboard_log_root(opt.checkpoints_dir, opt.experiment_name)
-    train_writer = SummaryWriter(os.path.join(tensorboard_log_root, "train"))
-    val_writer = SummaryWriter(os.path.join(tensorboard_log_root, "val"))
-
-    model = Trainer(opt)
-    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(trainable_params)
-
-    early_stopping = EarlyStopping(patience=opt.earlystop_epoch, delta=-0.0001, verbose=True)
-    for epoch in range(opt.niter):
-        epoch_loss_total = 0.0
-        epoch_step_count = 0
-        for data in tqdm(train_loader, desc=f"Epoch {epoch+1}/{opt.niter}"):
-            model.total_steps += 1
-
-            model.set_input(data)
-            model.optimizer.zero_grad(set_to_none=True)
-            with amp.autocast("cuda", enabled=use_amp, dtype=torch.bfloat16):
-                model.forward()
-                loss = model.get_loss()
-
-            scaler.scale(loss).backward()
-            scaler.step(model.optimizer)
-            scaler.update()
-            model.loss = float(loss.detach().item())
-            epoch_loss_total += model.loss
-            epoch_step_count += 1
-
-            if model.total_steps % opt.checkpoint_freq == 0:
-                print("Train loss: {} at step: {}".format(model.loss, model.total_steps))
-                train_writer.add_scalar('loss', model.loss, model.total_steps)
-
-            if model.total_steps % opt.checkpoint_freq == 0:
-                print('saving the latest model %s (epoch %d, model.total_steps %d)' %
-                      (opt.experiment_name, epoch, model.total_steps))
-                model.save_networks('latest')
-                
-        model.scheduler.step()
-        epoch_train_loss = epoch_loss_total / epoch_step_count if epoch_step_count > 0 else float('nan')
-
-        if epoch % opt.save_model_freq == 0:
-            print('saving the model at the end of epoch %d, iters %d' % (epoch, model.total_steps))
-            model.save_networks(epoch)
-
-        # Validation 
-        model.eval()
-        acc, roc_auc, ap = validate(model.model, val_loader)
-        val_writer.add_scalar('accuracy', acc, model.total_steps)
-        val_writer.add_scalar('roc_auc', roc_auc, model.total_steps)
-        val_writer.add_scalar('ap', ap, model.total_steps)
-        print(
-            "(Val @ epoch {}) train_loss: {}; acc: {}; roc_auc: {}; ap: {}".format(
+        for epoch in range(options.niter):
+            mean_loss = train_epoch(
+                trainer,
+                train_loader,
+                scaler,
+                train_writer,
+                options.checkpoint_freq,
                 epoch,
-                epoch_train_loss,
-                acc,
-                roc_auc,
-                ap,
+                options.niter,
             )
-        )
-        _append_evalacc_row(epoch, acc, roc_auc, ap)
-        _append_google_sheets_row(
-            reporter=google_sheets_reporter,
-            epoch=epoch,
-            train_loss=epoch_train_loss,
-            acc=acc,
-            roc_auc=roc_auc,
-            ap=ap,
-            total_steps=model.total_steps,
-        )
-        
-        early_stopping(acc, model)
-        if early_stopping.early_stop:
-            cont_train = model.adjust_learning_rate()
-            if cont_train:
-                print("Learning rate dropped by 2, continue training...")
-                early_stopping = EarlyStopping(patience=opt.earlystop_epoch, delta=-0.00005, verbose=True)
-            else:
-                print("Learning rate dropped to minimum, still training with minimum learning rate...")
-                early_stopping = EarlyStopping(patience=opt.earlystop_epoch, delta=-0.00005, verbose=True)
-                break
+            trainer.scheduler.step()
+            if epoch % options.save_model_freq == 0:
+                save_checkpoint(trainer, epoch)
 
-        model.train()
+            metrics = evaluate(trainer.model, validation_loader)
+            validation_writer.add_scalar("accuracy", metrics.accuracy, trainer.step)
+            validation_writer.add_scalar("roc_auc", metrics.roc_auc, trainer.step)
+            validation_writer.add_scalar(
+                "average_precision", metrics.average_precision, trainer.step
+            )
+            print(
+                f"epoch {epoch}: train_loss={mean_loss:.6f}, "
+                f"accuracy={metrics.accuracy:.6f}, roc_auc={metrics.roc_auc:.6f}, "
+                f"average_precision={metrics.average_precision:.6f}"
+            )
+            _record_epoch(reporter, epoch, mean_loss, metrics, trainer.step)
+
+            should_adjust = stopper.observe(
+                metrics.accuracy, lambda: save_checkpoint(trainer, "best")
+            )
+            if should_adjust:
+                if not trainer.lower_learning_rate():
+                    print("early stopping: learning rate has reached its minimum")
+                    break
+                new_lr = min(
+                    float(group["lr"]) for group in trainer.optimizer.param_groups
+                )
+                print(f"validation stalled; learning rate reduced to {new_lr:g}")
+                stopper.reset_patience(min_gain=0.00005)
+    finally:
+        train_writer.close()
+        validation_writer.close()
+
+
+def main() -> None:
+    run_training(TrainOptions().parse_args())
+
+
+if __name__ == "__main__":
+    main()
