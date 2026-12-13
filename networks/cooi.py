@@ -1,162 +1,150 @@
+from dataclasses import dataclass
+
 import torch
-import torch.nn as nn
-from typing import Tuple, List
+import torch.nn.functional as F
 
 
-class COOI:  # Coordinates On Original Image
-    def __init__(self):
-        self.stride: int = 32
-        self.cropped_size: int = 224
-        self.score_filter_size_list: List[List[int]] = [[3, 3], [2, 2]]
-        self.score_filter_num_list: List[int] = [3, 3]
-        self.score_nms_size_list: List[List[int]] = [[3, 3], [3, 3]]
-        self.score_nms_padding_list: List[List[int]] = [[1, 1], [1, 1]]
-        self.score_corresponding_patch_size_list: List[List[int]] = [
-            [224, 224],
-            [112, 112],
-        ]
-        self.score_filter_type_size: int = len(self.score_filter_size_list)
+@dataclass(frozen=True)
+class WindowSpec:
+    feature_extent: int
+    image_extent: int
+    proposals: int = 3
+
+
+def _activation_scores(features: torch.Tensor, extent: int) -> torch.Tensor:
+    pooled_channels = F.avg_pool2d(features, kernel_size=extent, stride=1)
+    return pooled_channels.sum(dim=1, keepdim=True)
+
+
+def _select_with_neighborhood_suppression(
+    scores: torch.Tensor, proposal_count: int, radius: int
+) -> list[torch.Tensor]:
+    remaining = scores.clone()
+    width = scores.shape[-1]
+    selected: list[torch.Tensor] = []
+
+    for _ in range(proposal_count):
+        peak_values, flat_indices = remaining.flatten(1).max(dim=1)
+        locations = torch.stack(
+            (
+                flat_indices.div(width, rounding_mode="floor"),
+                flat_indices.remainder(width),
+            ),
+            dim=1,
+        )
+        selected.append(locations)
+
+        neighborhood_peaks = F.max_pool2d(
+            remaining,
+            kernel_size=2 * radius + 1,
+            stride=1,
+            padding=radius,
+        )
+        outside_peak_neighborhoods = neighborhood_peaks.ne(
+            peak_values[:, None, None, None]
+        )
+        remaining = remaining * outside_peak_neighborhoods
+
+    return selected
+
+
+def _coordinates_on_source_image(
+    feature_locations: torch.Tensor,
+    feature_extent: int,
+    feature_shape: tuple[int, int],
+    image_sizes: torch.Tensor,
+    image_extent: int,
+) -> torch.Tensor:
+    grid_size = feature_locations.new_tensor(feature_shape)
+    relative_center = (2 * feature_locations + feature_extent).to(torch.float32) / (
+        2 * grid_size
+    )
+
+    integer_sizes = image_sizes.long()
+    short_side = integer_sizes.min(dim=1, keepdim=True).values
+    centered_crop_offset = (integer_sizes - short_side) // 2
+    center = (centered_crop_offset + short_side * relative_center).long()
+
+    start = center - image_extent // 2
+    end = center + image_extent // 2 + image_extent % 2
+
+    shift_from_low_edge = (-start).clamp_min(0)
+    start = start + shift_from_low_edge
+    end = end + shift_from_low_edge
+
+    shift_from_high_edge = (end - integer_sizes).clamp_min(0)
+    start = (start - shift_from_high_edge).clamp_min(0)
+    end = end - shift_from_high_edge
+    return torch.cat((start, end), dim=1)
+
+
+class InformativeRegionSelector:
+    def __init__(
+        self,
+        specifications: tuple[WindowSpec, ...],
+        suppression_radius: int = 2,
+    ) -> None:
+        self.specifications = specifications
+        self.suppression_radius = suppression_radius
+
+    def select(
+        self, features: torch.Tensor, image_sizes: torch.Tensor
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        if features.ndim != 4:
+            raise ValueError(
+                "features must have shape [batch, channels, height, width]"
+            )
+        if image_sizes.shape != (features.shape[0], 2):
+            raise ValueError("image_sizes must have shape [batch, 2]")
+
+        feature_shape = (features.shape[-2], features.shape[-1])
+        image_boxes: list[torch.Tensor] = []
+        all_feature_locations: list[torch.Tensor] = []
+
+        with torch.no_grad():
+            for specification in self.specifications:
+                scores = _activation_scores(
+                    features.detach(), specification.feature_extent
+                )
+                locations = _select_with_neighborhood_suppression(
+                    scores,
+                    specification.proposals,
+                    self.suppression_radius,
+                )
+                for location in locations:
+                    all_feature_locations.append(location)
+                    image_boxes.append(
+                        _coordinates_on_source_image(
+                            location,
+                            specification.feature_extent,
+                            feature_shape,
+                            image_sizes,
+                            specification.image_extent,
+                        )
+                    )
+
+        return torch.stack(image_boxes, dim=1), all_feature_locations
+
+
+class COOI:
+    def __init__(self) -> None:
+        self._selector = InformativeRegionSelector(
+            (WindowSpec(3, 224), WindowSpec(2, 112))
+        )
 
     def get_coordinates(
         self, fm: torch.Tensor, scale: torch.Tensor
-    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
-        """
-        fm: feature map from the backbone, shape [B, C, H, W]
-        scale: original image size, shape [B, 2]
-        """
-        with torch.no_grad():
-            batch_size, _, fm_height, fm_width = fm.size()
-            scale_min = torch.min(scale, dim=1, keepdim=True)[0].long()
-            scale_base = (scale - scale_min).long() // 2
-            input_loc_list = []
-            fps_loc_list = []
-            for type_no in range(self.score_filter_type_size):
-                score_avg = nn.functional.avg_pool2d(
-                    fm, self.score_filter_size_list[type_no], stride=1
-                )
-                score_sum = torch.sum(score_avg, dim=1, keepdim=True)
-                _, _, score_height, score_width = score_sum.size()
-                patch_height, patch_width = self.score_corresponding_patch_size_list[
-                    type_no
-                ]
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        return self._selector.select(fm, scale)
 
-                for filter_no in range(self.score_filter_num_list[type_no]):
-                    score_sum_flat = score_sum.view(batch_size, -1)
-                    value_max, loc_max_flat = torch.max(score_sum_flat, dim=1)
-                    loc_max = torch.stack(
-                        (loc_max_flat // score_width, loc_max_flat % score_width), dim=1
-                    )
-                    fps_loc_list.append(loc_max)
-                    top_patch = nn.functional.max_pool2d(
-                        score_sum,
-                        self.score_nms_size_list[type_no],
-                        stride=1,
-                        padding=self.score_nms_padding_list[type_no],
-                    )
-                    value_max = value_max.view(-1, 1, 1, 1)
-                    erase = (top_patch != value_max).float()
-                    score_sum = score_sum * erase
 
-                    # location in the original images
-                    loc_rate_h = (2 * loc_max[:, 0] + fm_height - score_height + 1) / (
-                        2 * fm_height
-                    )
-                    loc_rate_w = (2 * loc_max[:, 1] + fm_width - score_width + 1) / (
-                        2 * fm_width
-                    )
-                    loc_rate = torch.stack((loc_rate_h, loc_rate_w), dim=1)
-                    loc_center = (scale_base + scale_min * loc_rate).long()
-                    loc_top = loc_center[:, 0] - patch_height // 2
-                    loc_bot = loc_center[:, 0] + patch_height // 2 + patch_height % 2
-                    loc_lef = loc_center[:, 1] - patch_width // 2
-                    loc_rig = loc_center[:, 1] + patch_width // 2 + patch_width % 2
-                    loc_tl = torch.stack((loc_top, loc_lef), dim=1)
-                    loc_br = torch.stack((loc_bot, loc_rig), dim=1)
+class ViTCOOI:
+    def __init__(self) -> None:
+        self._selector = InformativeRegionSelector(
+            (WindowSpec(6, 224), WindowSpec(4, 112))
+        )
 
-                    # For boundary conditions
-                    loc_below = loc_tl.detach().clone()  # too low
-                    loc_below[loc_below > 0] = 0
-                    loc_br -= loc_below
-                    loc_tl -= loc_below
-                    loc_over = loc_br - scale.long()  # too high
-                    loc_over[loc_over < 0] = 0
-                    loc_tl -= loc_over
-                    loc_br -= loc_over
-                    loc_tl[loc_tl < 0] = 0  # patch too large
-
-                    input_loc_list.append(torch.cat((loc_tl, loc_br), dim=1))
-
-            input_loc_tensor = torch.stack(tensors=input_loc_list, dim=1)  # (7,6,4)
-
-            return input_loc_tensor, fps_loc_list
-
-class ViTCOOI:  
-    def __init__(self):
-        self.stride: int = 16 # ViT patch size
-        self.cropped_size: int = 224
-        # Doubled filter sizes to account for the 14x14 grid
-        self.score_filter_size_list: List[List[int]] = [[6, 6], [4, 4]]
-        self.score_filter_num_list: List[int] = [3, 3]
-        self.score_nms_size_list: List[List[int]] = [[5, 5], [5, 5]]
-        self.score_nms_padding_list: List[List[int]] = [[2, 2], [2, 2]]
-        self.score_corresponding_patch_size_list: List[List[int]] = [
-            [224, 224],
-            [112, 112],
-        ]
-        self.score_filter_type_size: int = len(self.score_filter_size_list)
-
-    def get_coordinates(self, fm: torch.Tensor, scale: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
-        # You can paste the exact same internal implementation of get_coordinates 
-        # from the original COOI class here. The math holds perfectly.
-        with torch.no_grad():
-            batch_size, _, fm_height, fm_width = fm.size()
-            scale_min = torch.min(scale, dim=1, keepdim=True)[0].long()
-            scale_base = (scale - scale_min).long() // 2
-            input_loc_list = []
-            fps_loc_list = []
-            for type_no in range(self.score_filter_type_size):
-                score_avg = nn.functional.avg_pool2d(
-                    fm, self.score_filter_size_list[type_no], stride=1
-                )
-                score_sum = torch.sum(score_avg, dim=1, keepdim=True)
-                _, _, score_height, score_width = score_sum.size()
-                patch_height, patch_width = self.score_corresponding_patch_size_list[type_no]
-
-                for filter_no in range(self.score_filter_num_list[type_no]):
-                    score_sum_flat = score_sum.view(batch_size, -1)
-                    value_max, loc_max_flat = torch.max(score_sum_flat, dim=1)
-                    loc_max = torch.stack((loc_max_flat // score_width, loc_max_flat % score_width), dim=1)
-                    fps_loc_list.append(loc_max)
-                    top_patch = nn.functional.max_pool2d(
-                        score_sum, self.score_nms_size_list[type_no],
-                        stride=1, padding=self.score_nms_padding_list[type_no],
-                    )
-                    value_max = value_max.view(-1, 1, 1, 1)
-                    erase = (top_patch != value_max).float()
-                    score_sum = score_sum * erase
-
-                    loc_rate_h = (2 * loc_max[:, 0] + fm_height - score_height + 1) / (2 * fm_height)
-                    loc_rate_w = (2 * loc_max[:, 1] + fm_width - score_width + 1) / (2 * fm_width)
-                    loc_rate = torch.stack((loc_rate_h, loc_rate_w), dim=1)
-                    loc_center = (scale_base + scale_min * loc_rate).long()
-                    loc_top = loc_center[:, 0] - patch_height // 2
-                    loc_bot = loc_center[:, 0] + patch_height // 2 + patch_height % 2
-                    loc_lef = loc_center[:, 1] - patch_width // 2
-                    loc_rig = loc_center[:, 1] + patch_width // 2 + patch_width % 2
-                    loc_tl = torch.stack((loc_top, loc_lef), dim=1)
-                    loc_br = torch.stack((loc_bot, loc_rig), dim=1)
-
-                    loc_below = loc_tl.detach().clone()
-                    loc_below[loc_below > 0] = 0
-                    loc_br -= loc_below
-                    loc_tl -= loc_below
-                    loc_over = loc_br - scale.long() 
-                    loc_over[loc_over < 0] = 0
-                    loc_tl -= loc_over
-                    loc_br -= loc_over
-                    loc_tl[loc_tl < 0] = 0  
-
-                    input_loc_list.append(torch.cat((loc_tl, loc_br), dim=1))
-
-            input_loc_tensor = torch.stack(tensors=input_loc_list, dim=1)  
-            return input_loc_tensor, fps_loc_list
+    def get_coordinates(
+        self, fm: torch.Tensor, scale: torch.Tensor
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        return self._selector.select(fm, scale)
