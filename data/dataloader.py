@@ -24,21 +24,23 @@ def _join_data_path(root: str, *parts: str) -> str:
     clean_parts = [part.strip("/\\") for part in parts if part]
     if root.startswith("https://") or root.startswith("http://"):
         parsed = urlsplit(root)
-        base_path = parsed.path.rstrip('/\\')
+        base_path = parsed.path.rstrip("/\\")
 
         if base_path and clean_parts:
-            joined_path = '/'.join([base_path, *clean_parts])
+            joined_path = "/".join([base_path, *clean_parts])
         elif base_path:
             joined_path = base_path
         elif clean_parts:
-            joined_path = '/' + '/'.join(clean_parts)
+            joined_path = "/" + "/".join(clean_parts)
         else:
-            joined_path = '/'
+            joined_path = "/"
 
-        if not joined_path.startswith('/'):
-            joined_path = '/' + joined_path
+        if not joined_path.startswith("/"):
+            joined_path = "/" + joined_path
 
-        return urlunsplit((parsed.scheme, parsed.netloc, joined_path, parsed.query, parsed.fragment))
+        return urlunsplit(
+            (parsed.scheme, parsed.netloc, joined_path, parsed.query, parsed.fragment)
+        )
 
     if root.startswith("gs://") or root.startswith("az://"):
         return "/".join([root.rstrip("/"), *clean_parts])
@@ -67,7 +69,7 @@ class Processor:
         self._crop_size = crop_size
 
         self._to_image = v2.ToImage()
-        
+
         self._augment = v2.Compose(
             [
                 v2.RandomApply(
@@ -76,18 +78,13 @@ class Processor:
                     p=opt.transforms.get("blur", 0),
                 ),
                 v2.RandomApply(
-                    [v2.JPEG(quality=opt.jpeg_quality)], 
-                    p=opt.transforms.get("jpeg", 0)
+                    [v2.JPEG(quality=opt.jpeg_quality)], p=opt.transforms.get("jpeg", 0)
                 ),
-                v2.RandomHorizontalFlip(
-                    p=opt.transforms.get("hflip", 0)
-                ),
-                v2.RandomInvert(
-                    p=opt.transforms.get("invert", 0)
-                ),
+                v2.RandomHorizontalFlip(p=opt.transforms.get("hflip", 0)),
+                v2.RandomInvert(p=opt.transforms.get("invert", 0)),
             ]
         )
-        
+
         self._make_square = v2.Compose(
             [
                 v2.Resize(input_size, antialias=True),
@@ -109,13 +106,13 @@ class Processor:
         self, pil_img: Image.Image
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         img = self._to_image(pil_img)
-        
+
         if self._train or self._force_augment:
             img = self._augment(img)
-            
+
         base = self._make_square(img)
         _, h, w = base.shape
-            
+
         input_img = self._norm(self._to_float(base))
 
         cropped = self._make_cropped(base)
@@ -141,12 +138,9 @@ def patch_collate_test(batch):
     filename = [item[4] for item in batch]
     return [input_img, cropped_img, target, scale, filename]
 
-class GenImageDataset(Dataset):
-    """Like GenImageDataset, but returns the old GLFF tuple.
 
-    Output matches data/dataset_train.py:
-      (input_img, cropped_img, target, scale, img_name)
-    """
+class GenImageDataset(Dataset):
+    """Read labeled images and retain the source path with each sample."""
 
     def __init__(
         self,
@@ -161,7 +155,11 @@ class GenImageDataset(Dataset):
         super().__init__()
         self.root = root
         self.processor = Processor(
-            opt, train=train, input_size=input_size, crop_size=crop_size, force_augment=force_augment
+            opt,
+            train=train,
+            input_size=input_size,
+            crop_size=crop_size,
+            force_augment=force_augment,
         )
 
         self.images: list[str] = []
@@ -231,7 +229,13 @@ def load_azstoragetorch_blob_dataset(
         )
     )
 
-    processor = Processor(opt, train=train, input_size=input_size, crop_size=crop_size, force_augment=force_augment)
+    processor = Processor(
+        opt,
+        train=train,
+        input_size=input_size,
+        crop_size=crop_size,
+        force_augment=force_augment,
+    )
 
     def transform_fn(blob: Blob):
         with blob.reader() as f:
@@ -245,7 +249,7 @@ def load_azstoragetorch_blob_dataset(
     return BlobDataset.from_container_url(
         container_url,
         prefix=prefix if prefix else None,
-        transform=transform_fn, # pyright: ignore[reportArgumentType]
+        transform=transform_fn,  # pyright: ignore[reportArgumentType]
     )
 
 
@@ -261,7 +265,13 @@ def load_dataflux_mapstyle_dataset(
     bucket_name = model_path.replace("gs://", "").split("/")[0]
     prefix = "/".join(model_path.replace("gs://", "").split("/")[1:])
 
-    processor = Processor(opt, train=train, input_size=input_size, crop_size=crop_size, force_augment=force_augment)
+    processor = Processor(
+        opt,
+        train=train,
+        input_size=input_size,
+        crop_size=crop_size,
+        force_augment=force_augment,
+    )
 
     def format_fn(path: str, bytes_content: bytes):
         img: Image.Image = Image.open(BytesIO(bytes_content)).convert("RGB")
@@ -305,7 +315,12 @@ def load_dataset(
             force_augment=force_augment,
         )
     return GenImageDataset(
-        model_path, opt, train=train, input_size=input_size, crop_size=crop_size, force_augment=force_augment
+        model_path,
+        opt,
+        train=train,
+        input_size=input_size,
+        crop_size=crop_size,
+        force_augment=force_augment,
     )
 
 
@@ -373,6 +388,7 @@ def _list_azure_wds_shards(dataroot_url: str, model: str, split_name: str) -> li
 def is_not_none(x):
     return x is not None
 
+
 class WDSDecoder:
     def __init__(self, processor):
         self.processor = processor
@@ -405,6 +421,7 @@ class WDSDecoder:
         input_img, cropped_img, scale = self.processor(img_pil)
         return input_img, cropped_img, label_int, scale, key
 
+
 def get_loader(
     opt: DatasetOptions,
     *,
@@ -427,10 +444,14 @@ def get_loader(
         urls = []
         split_name = "train" if train else "val"
         for model in opt.models:
-            if opt.dataroot.startswith("https://") or opt.dataroot.startswith("http://"):
+            if opt.dataroot.startswith("https://") or opt.dataroot.startswith(
+                "http://"
+            ):
                 urls.extend(_list_azure_wds_shards(opt.dataroot, model, split_name))
             else:
-                search_pattern = _join_data_path(opt.dataroot, model, f"{split_name}-*.tar")
+                search_pattern = _join_data_path(
+                    opt.dataroot, model, f"{split_name}-*.tar"
+                )
                 sorted_matched_files = sorted(glob.glob(search_pattern))
                 urls.extend(sorted_matched_files)
 
@@ -438,25 +459,35 @@ def get_loader(
             raise ValueError(
                 f"No WebDataset shards found for split '{split_name}'. Check dataroot, models, and SAS permissions."
             )
-        
-        processor = Processor(opt, train=train, input_size=input_size, crop_size=crop_size, force_augment=force_augment)
+
+        processor = Processor(
+            opt,
+            train=train,
+            input_size=input_size,
+            crop_size=crop_size,
+            force_augment=force_augment,
+        )
         decoder = WDSDecoder(processor)
         loader_workers = min(max(1, opt.workers), len(urls))
 
-        dataset = wds.WebDataset( # type: ignore
+        dataset = wds.WebDataset(  # type: ignore
             urls,
-            nodesplitter=wds.split_by_node, # type: ignore
+            nodesplitter=wds.split_by_node,  # type: ignore
             shardshuffle=1000 if train else False,
-            handler=wds.ignore_and_continue, # type: ignore
+            handler=wds.ignore_and_continue,  # type: ignore
             empty_check=False,
-        ) # type: ignore
+        )  # type: ignore
         if train:
             shuffle_buffer = max(1000, opt.batch_size * 200)
             dataset = dataset.shuffle(shuffle_buffer)
 
-        dataset = dataset.decode("pil", handler=wds.ignore_and_continue).map(decoder, handler=wds.ignore_and_continue).select(is_not_none) # type: ignore
+        dataset = (
+            dataset.decode("pil", handler=wds.ignore_and_continue)
+            .map(decoder, handler=wds.ignore_and_continue)
+            .select(is_not_none)
+        )  # type: ignore
         if getattr(opt, "wds_cache_in_ram", False):
-            dataset = dataset.mcached() # type: ignore
+            dataset = dataset.mcached()  # type: ignore
         return DataLoader(
             dataset,
             batch_size=opt.batch_size,
