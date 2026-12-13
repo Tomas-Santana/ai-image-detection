@@ -1,7 +1,7 @@
 [project]
-name = "glff"
+name = "ai-image-detection"
 version = "0.1.0"
-description = "Add your description here"
+description = "Research code for synthetic-image detection with global and local features"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

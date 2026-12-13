@@ -6,3 +6,4 @@ DATAROOT_WDS/
 .env
 tiny_genimage/
 checkpoints/
+weights/

@@ -810,7 +810,7 @@ wheels = [
 ]
 
 [[package]]
-name = "glff"
+name = "ai-image-detection"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
